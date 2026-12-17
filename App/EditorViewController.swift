@@ -21,6 +21,10 @@ final class EditorViewController: UIViewController {
     /// The tester chose Waze's own sign-in page: the app's stays away until the editor has opened.
     private var preferWebSignIn = false
     private var signInTimer: Timer?
+    /// Looks every moment for Waze's sign-in box, which the editor shows inside its own page.
+    private var signInWatch: Timer?
+    /// Waze's sign-in is on screen, as its own page or as the box inside the editor.
+    private var onSignIn = false
 
     private var appVersion: String {
         let info = Bundle.main.infoDictionary
@@ -82,6 +86,8 @@ final class EditorViewController: UIViewController {
         view.addGestureRecognizer(press)
         NotificationCenter.default.addObserver(self, selector: #selector(shaken), name: ShakeWindow.shaken, object: nil)
         NotificationCenter.default.addObserver(self, selector: #selector(goingAway), name: UIApplication.willResignActiveNotification, object: nil)
+
+        signInWatch = Timer.scheduledTimer(withTimeInterval: 1.5, repeats: true) { [weak self] _ in self?.syncSignIn() }
 
         start()
     }
@@ -332,11 +338,29 @@ extension EditorViewController {
         return path.contains("/signin") || path.contains("/login")
     }
 
+    /// True when the editor page shows Waze's sign-in box (an iframe of its /signin page).
+    static let signInBoxCheck = """
+    (() => {
+      const box = [...document.querySelectorAll('iframe')].find(f => /\\/signin/i.test(f.src || ''));
+      if (!box) return false;
+      const r = box.getBoundingClientRect(), s = getComputedStyle(box);
+      return r.width > 40 && r.height > 40 && s.display !== 'none' && s.visibility !== 'hidden' && s.opacity !== '0';
+    })()
+    """
+
     /// Shows the app's sign-in page while Waze's is open behind it.
     func syncSignIn() {
-        let onSignIn = isSignInPage(webView.url)
-        if !onSignIn { preferWebSignIn = false }
-        if onSignIn && !preferWebSignIn {
+        if isSignInPage(webView.url) { applySignIn(true); return }
+        guard let url = webView.url, isEditorSite(url) else { applySignIn(false); return }
+        webView.evaluateJavaScript(Self.signInBoxCheck) { [weak self] result, _ in
+            self?.applySignIn((result as? Bool) == true)
+        }
+    }
+
+    private func applySignIn(_ shown: Bool) {
+        onSignIn = shown
+        if !shown { preferWebSignIn = false }
+        if shown && !preferWebSignIn {
             if signInView == nil { buildSignIn() }
         } else if let view = signInView {
             signInTimer?.invalidate()
@@ -394,7 +418,7 @@ extension EditorViewController {
                 // Still on the sign-in page after a while: Waze said no, or wants a check of its own.
                 self.signInTimer?.invalidate()
                 self.signInTimer = Timer.scheduledTimer(withTimeInterval: 9, repeats: false) { [weak self] _ in
-                    guard let self, let sign = self.signInView, self.isSignInPage(self.webView.url) else { return }
+                    guard let self, let sign = self.signInView, self.onSignIn else { return }
                     self.webView.callAsyncJavaScript(Self.pageHelpers + "return problemText();", arguments: [:], in: nil, in: .page) { result in
                         let said = (try? result.get()) as? String ?? ""
                         sign.show(problem: said.isEmpty ? "Waze didn’t sign you in. Check your username and password, or finish on Waze’s page." : said, offeringWeb: true)
@@ -417,7 +441,12 @@ extension EditorViewController {
     /// Small helpers for Waze's sign-in page, whose fields may sit inside its components' shadow roots.
     static let pageHelpers = """
     const wait = ms => new Promise(done => setTimeout(done, ms));
-    const allDeep = (selector, root = document, found = []) => {
+    // On the editor, Waze's sign-in sits in an iframe of the same site: work inside it.
+    const signInDoc = () => {
+      const box = [...document.querySelectorAll('iframe')].find(f => /\\/signin/i.test(f.src || ''));
+      try { return (box && box.contentDocument) || document; } catch (_) { return document; }
+    };
+    const allDeep = (selector, root = signInDoc(), found = []) => {
       for (const node of root.querySelectorAll(selector)) found.push(node);
       for (const host of root.querySelectorAll('*')) if (host.shadowRoot) allDeep(selector, host.shadowRoot, found);
       return found;
@@ -426,11 +455,12 @@ extension EditorViewController {
     const findDeep = selector => allDeep(selector).find(visible) || null;
     const userField = () => allDeep('input').filter(visible).find(input => /username|email|user/i.test((input.name || '') + ' ' + (input.autocomplete || '') + ' ' + (input.id || '') + ' ' + (input.placeholder || '')) || input.type === 'email') || allDeep('input[type="text"]').find(visible) || null;
     const type = (input, value) => {
-      const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
+      const win = input.ownerDocument.defaultView || window;
+      const setter = Object.getOwnPropertyDescriptor(win.HTMLInputElement.prototype, 'value').set;
       input.focus();
       setter.call(input, value);
-      input.dispatchEvent(new Event('input', { bubbles: true, composed: true }));
-      input.dispatchEvent(new Event('change', { bubbles: true, composed: true }));
+      input.dispatchEvent(new win.Event('input', { bubbles: true, composed: true }));
+      input.dispatchEvent(new win.Event('change', { bubbles: true, composed: true }));
     };
     const label = node => ((node.innerText || node.textContent || node.value || node.getAttribute('aria-label') || '') + '').trim();
     const pressText = pattern => {
