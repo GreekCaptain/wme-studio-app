@@ -281,6 +281,13 @@ final class EditorViewController: UIViewController {
 
     // MARK: Leaving the editor
 
+    /// Google's and Apple's sign-in pages, which the editor's sign-in goes through.
+    private func isSignInSite(_ url: URL) -> Bool {
+        guard let host = url.host?.lowercased() else { return false }
+        return host == "accounts.google.com" || host.hasSuffix(".google.com") || host == "accounts.youtube.com"
+            || host == "appleid.apple.com" || isEditorSite(url)
+    }
+
     private func isEditorSite(_ url: URL) -> Bool {
         guard let host = url.host?.lowercased() else { return false }
         return host == "waze.com" || host.hasSuffix(".waze.com")
@@ -305,24 +312,12 @@ extension EditorViewController: WKNavigationDelegate, WKUIDelegate {
         let mainFrame = navigationAction.targetFrame?.isMainFrame ?? false
         if !mainFrame { decisionHandler(.allow); return }
 
-        let host = url.host?.lowercased() ?? ""
-        if host == "accounts.google.com" || host == "appleid.apple.com" {
-            decisionHandler(.cancel)
-            let alert = UIAlertController(
-                title: "Sign in with your Waze account",
-                message: "Google and Apple don’t allow signing in inside apps. Use your Waze username and password on the editor’s sign-in page.",
-                preferredStyle: .alert
-            )
-            alert.addAction(UIAlertAction(title: "OK", style: .default))
-            present(alert, animated: true)
-            return
-        }
         if url.scheme != "http" && url.scheme != "https" && url.scheme != "about" && url.scheme != "blob" && url.scheme != "data" {
             decisionHandler(.cancel)
             UIApplication.shared.open(url)
             return
         }
-        if (url.scheme == "http" || url.scheme == "https") && !isEditorSite(url) {
+        if (url.scheme == "http" || url.scheme == "https") && !isEditorSite(url) && !isSignInSite(url) {
             decisionHandler(.cancel)
             openOutside(url)
             return
@@ -355,10 +350,21 @@ extension EditorViewController: WKNavigationDelegate, WKUIDelegate {
     }
 
     func webView(_ webView: WKWebView, createWebViewWith configuration: WKWebViewConfiguration, for navigationAction: WKNavigationAction, windowFeatures: WKWindowFeatures) -> WKWebView? {
-        if let url = navigationAction.request.url {
-            if isEditorSite(url) && url.path.contains("editor") { webView.load(URLRequest(url: url)) }
-            else { openOutside(url) }
+        let url = navigationAction.request.url
+        if let url, isEditorSite(url), url.path.contains("editor") {
+            webView.load(URLRequest(url: url))
+            return nil
         }
+        // "Sign in with Google" opens Google in a small window that tells the editor when you're signed in. It opens
+        // inside the app as a sheet, still joined to the editor (in Safari it couldn't answer the editor).
+        if url == nil || url?.scheme == "about" || url?.absoluteString.isEmpty == true || url.map(isSignInSite) == true {
+            let popup = PopupViewController(configuration: configuration)
+            let sheet = UINavigationController(rootViewController: popup)
+            sheet.modalPresentationStyle = .pageSheet
+            (presentedViewController ?? self).present(sheet, animated: true)
+            return popup.webView
+        }
+        if let url { openOutside(url) }
         return nil
     }
 
@@ -448,5 +454,56 @@ final class LoadingCover: UIView {
             self.isHidden = true
             self.spinner.stopAnimating()
         }
+    }
+}
+
+/// A window the editor opened for signing in (Google's), shown as a sheet. It closes itself when the page closes
+/// it, which is how Google says the sign-in is done.
+final class PopupViewController: UIViewController, WKUIDelegate, WKNavigationDelegate {
+    let webView: WKWebView
+
+    init(configuration: WKWebViewConfiguration) {
+        webView = WKWebView(frame: .zero, configuration: configuration)
+        super.init(nibName: nil, bundle: nil)
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) is not used") }
+
+    override func viewDidLoad() {
+        super.viewDidLoad()
+        view.backgroundColor = .systemBackground
+        navigationItem.rightBarButtonItem = UIBarButtonItem(systemItem: .close, primaryAction: UIAction { [weak self] _ in
+            self?.dismiss(animated: true)
+        })
+        webView.uiDelegate = self
+        webView.navigationDelegate = self
+        webView.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(webView)
+        NSLayoutConstraint.activate([
+            webView.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor),
+            webView.bottomAnchor.constraint(equalTo: view.bottomAnchor),
+            webView.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            webView.trailingAnchor.constraint(equalTo: view.trailingAnchor)
+        ])
+        title = "Sign in"
+    }
+
+    func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
+        title = webView.url?.host ?? "Sign in"
+    }
+
+    func webViewDidClose(_ webView: WKWebView) {
+        dismiss(animated: true)
+    }
+
+    func webView(_ webView: WKWebView, createWebViewWith configuration: WKWebViewConfiguration, for navigationAction: WKNavigationAction, windowFeatures: WKWindowFeatures) -> WKWebView? {
+        if let url = navigationAction.request.url { webView.load(URLRequest(url: url)) }
+        return nil
+    }
+
+    func webView(_ webView: WKWebView, runJavaScriptAlertPanelWithMessage message: String, initiatedByFrame frame: WKFrameInfo, completionHandler: @escaping () -> Void) {
+        let alert = UIAlertController(title: nil, message: message, preferredStyle: .alert)
+        alert.addAction(UIAlertAction(title: "OK", style: .default) { _ in completionHandler() })
+        if presentedViewController == nil { present(alert, animated: true) } else { completionHandler() }
     }
 }

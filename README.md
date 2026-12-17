@@ -11,7 +11,7 @@ editor full screen.
 - **Studio file address**: by default the app takes the released Studio from `wme-studio.com/studio/`. A tester pastes
   their own **beta install link** from the Beta page here.
 - A newer Studio is downloaded in the background; a blue button at the bottom says when it's ready.
-- Sign in with your **Waze username and password**. Google and Apple don't allow their sign-in inside apps.
+- **Sign in with Google** opens Google in a sheet inside the app; it closes by itself once you are signed in.
 
 ## Building (no Mac needed)
 
