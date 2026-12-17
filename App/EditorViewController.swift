@@ -196,7 +196,7 @@ final class EditorViewController: UIViewController {
             touchPoints: navigator.maxTouchPoints, coarse: media('(pointer: coarse)'), fine: media('(pointer: fine)'), hoverNone: media('(hover: none)'),
             screen: [screen.width, screen.height], window: [innerWidth, innerHeight], dpr: devicePixelRatio, orientation: (screen.orientation && screen.orientation.type) || String(window.orientation),
             topFrame: window.top === window.self, viewport: (document.querySelector('meta[name=viewport]') || {}).content || null,
-            studioOn: !!document.getElementById('wme-studio-userscript-ui'), marks,
+            studioOn: !!document.getElementById('wme-studio-userscript-ui'), marks, online: navigator.onLine,
             problems: (() => { try { return (window.WMEStudioRecentProblems || []).slice(-8); } catch (_) { return null; } })()
           });
         })()
@@ -207,12 +207,43 @@ final class EditorViewController: UIViewController {
             let saved = self.store.values.filter { $0.key.lowercased().contains("phone") || $0.key.hasSuffix(".enabled") || $0.key.hasSuffix("settings") }
                 .mapValues { $0.count > 300 ? String($0.prefix(300)) + "…" : $0 }
             let savedText = (try? JSONSerialization.data(withJSONObject: saved, options: [.sortedKeys])).flatMap { String(data: $0, encoding: .utf8) } ?? "{}"
-            let text = "WME Studio app \(self.appVersion), \(self.bundle.map { "\($0.name) \($0.version)" } ?? "no Studio")\(self.studioOff ? " (off)" : "")\niOS \(UIDevice.current.systemVersion), \(UIDevice.current.model)\npage: \(page)\nsaved: \(savedText)"
+            let replies = Self.replySummary(self.store.values["wmeStudio.scheduledReplies.v1"], linked: self.store.values["wmeStudio.cloudSync.v1"] != nil)
+            let text = "WME Studio app \(self.appVersion), \(self.bundle.map { "\($0.name) \($0.version)" } ?? "no Studio")\(self.studioOff ? " (off)" : "")\niOS \(UIDevice.current.systemVersion), \(UIDevice.current.model)\npage: \(page)\nsaved: \(savedText)\nreplies: \(replies)"
             UIPasteboard.general.string = text
             let alert = UIAlertController(title: "Copied", message: "Paste it into the chat.", preferredStyle: .alert)
             alert.addAction(UIAlertAction(title: "OK", style: .default))
             self.present(alert, animated: true)
         }
+    }
+
+    /// Scheduled replies, for a bug report: counts, what's due, and what is waiting to reach my server. Never the
+    /// replies' words, and never Cloud Sync's key (only whether one is saved).
+    private static func replySummary(_ stored: String?, linked: Bool) -> String {
+        guard let stored, let data = stored.data(using: .utf8),
+              let value = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return "{\"stored\": false, \"cloudSyncSaved\": \(linked)}"
+        }
+        let now = Date().timeIntervalSince1970 * 1000
+        let jobs = (value["jobs"] as? [String: Any] ?? [:]).values.compactMap { $0 as? [String: Any] }
+        var states: [String: Int] = [:]
+        for job in jobs { states[job["state"] as? String ?? "?", default: 0] += 1 }
+        let due = jobs.filter { ($0["state"] as? String) == "queued" && (($0["dueAt"] as? NSNumber)?.doubleValue ?? .infinity) <= now }
+        let sample: [[String: Any]] = due.prefix(4).map { job in
+            let history = (job["history"] as? [[Any]] ?? []).suffix(3).map { entry in entry.prefix(2).map { "\($0)" }.joined(separator: " ") }
+            return ["stack": job["stackId"] is String, "localOnly": job["localOnly"] as? Bool ?? false, "unreadable": job["unreadable"] as? Bool ?? false,
+                    "dirty": job["dirty"] as? Bool ?? false, "attempts": job["attempts"] ?? 0, "reason": job["reason"] ?? "", "nextTryAt": job["nextTryAt"] ?? NSNull(),
+                    "hasText": !((job["text"] as? String) ?? "").isEmpty, "expectMe": (job["expect"] as? [String: Any])?["me"] ?? NSNull(), "history": history]
+        }
+        let outbox: [[String: Any]] = (value["outbox"] as? [[String: Any]] ?? []).prefix(6).map { item in
+            ["op": item["op"] ?? "?", "at": item["at"] ?? 0, "jobs": (item["jobs"] as? [Any])?.count ?? 1, "result": item["result"] ?? NSNull(), "action": item["action"] ?? NSNull()]
+        }
+        let stacks = (value["stacks"] as? [String: Any] ?? [:]).values.compactMap { ($0 as? [String: Any])?["state"] as? String }
+        let summary: [String: Any] = [
+            "mode": value["mode"] ?? "", "since": value["since"] ?? "", "cloudSyncSaved": linked, "states": states, "due": due.count,
+            "dueSample": sample, "outbox": (value["outbox"] as? [Any])?.count ?? 0, "outboxHead": outbox, "stacks": stacks
+        ]
+        guard JSONSerialization.isValidJSONObject(summary), let out = try? JSONSerialization.data(withJSONObject: summary, options: [.sortedKeys]) else { return "{}" }
+        return String(data: out, encoding: .utf8) ?? "{}"
     }
 
     private func showMenu() {
