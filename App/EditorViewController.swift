@@ -196,7 +196,8 @@ final class EditorViewController: UIViewController {
             touchPoints: navigator.maxTouchPoints, coarse: media('(pointer: coarse)'), fine: media('(pointer: fine)'), hoverNone: media('(hover: none)'),
             screen: [screen.width, screen.height], window: [innerWidth, innerHeight], dpr: devicePixelRatio, orientation: (screen.orientation && screen.orientation.type) || String(window.orientation),
             topFrame: window.top === window.self, viewport: (document.querySelector('meta[name=viewport]') || {}).content || null,
-            studioOn: !!document.getElementById('wme-studio-userscript-ui'), marks
+            studioOn: !!document.getElementById('wme-studio-userscript-ui'), marks,
+            problems: (() => { try { return (window.WMEStudioRecentProblems || []).slice(-8); } catch (_) { return null; } })()
           });
         })()
         """
