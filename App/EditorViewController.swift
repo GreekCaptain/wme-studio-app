@@ -1,0 +1,452 @@
+import SafariServices
+import UIKit
+import WebKit
+
+/// The Waze Map Editor, full screen, with WME Studio in it.
+final class EditorViewController: UIViewController {
+    private static let editorAddress = URL(string: "https://www.waze.com/editor")!
+
+    private var webView: WKWebView!
+    private let loader = StudioLoader()
+    private let store = ValueStore()
+    private var requests: RequestBridge!
+    private var bundle: StudioBundle?
+    private var studioCode = ""
+    private var studioOff = false
+    private var menuItems: [(id: Int, name: String)] = []
+    private let cover = LoadingCover()
+    private var notice: UIButton?
+    private var pendingBundle: StudioBundle?
+
+    private var appVersion: String {
+        let info = Bundle.main.infoDictionary
+        return "\(info?["CFBundleShortVersionString"] as? String ?? "1.0") (\(info?["CFBundleVersion"] as? String ?? "1"))"
+    }
+
+    override var preferredStatusBarStyle: UIStatusBarStyle { .lightContent }
+
+    override func viewDidLoad() {
+        super.viewDidLoad()
+        view.backgroundColor = UIColor(named: "LaunchBackground")
+
+        let configuration = WKWebViewConfiguration()
+        configuration.websiteDataStore = .default()
+        configuration.allowsInlineMediaPlayback = true
+        // Look like Safari on this iPhone: the editor turns some browsers away.
+        let major = UIDevice.current.systemVersion.split(separator: ".").first.map(String.init) ?? "18"
+        configuration.applicationNameForUserAgent = "Version/\(major).0 Mobile/15E148 Safari/604.1"
+        let controller = configuration.userContentController
+        for name in ["wsstore", "wsclip", "wsopen", "wsmenu", "wsapp", "wsxhrAbort"] {
+            controller.add(ScriptHandler(self), contentWorld: .page, name: name)
+        }
+        controller.addScriptMessageHandler(ScriptHandler(self), contentWorld: .page, name: "wsxhr")
+
+        webView = WKWebView(frame: .zero, configuration: configuration)
+        webView.navigationDelegate = self
+        webView.uiDelegate = self
+        webView.isOpaque = false
+        webView.backgroundColor = view.backgroundColor
+        webView.scrollView.backgroundColor = view.backgroundColor
+        webView.scrollView.bounces = false
+        webView.allowsBackForwardNavigationGestures = false
+        if #available(iOS 16.4, *) { webView.isInspectable = true }
+        webView.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(webView)
+        NSLayoutConstraint.activate([
+            webView.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor),
+            webView.bottomAnchor.constraint(equalTo: view.bottomAnchor),
+            webView.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            webView.trailingAnchor.constraint(equalTo: view.trailingAnchor)
+        ])
+        requests = RequestBridge(cookieStore: configuration.websiteDataStore.httpCookieStore)
+
+        cover.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(cover)
+        NSLayoutConstraint.activate([
+            cover.topAnchor.constraint(equalTo: view.topAnchor),
+            cover.bottomAnchor.constraint(equalTo: view.bottomAnchor),
+            cover.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            cover.trailingAnchor.constraint(equalTo: view.trailingAnchor)
+        ])
+
+        let press = UILongPressGestureRecognizer(target: self, action: #selector(threeFingerPress(_:)))
+        press.numberOfTouchesRequired = 3
+        press.minimumPressDuration = 0.6
+        press.cancelsTouchesInView = false
+        view.addGestureRecognizer(press)
+        NotificationCenter.default.addObserver(self, selector: #selector(shaken), name: ShakeWindow.shaken, object: nil)
+        NotificationCenter.default.addObserver(self, selector: #selector(goingAway), name: UIApplication.willResignActiveNotification, object: nil)
+
+        start()
+    }
+
+    // MARK: Starting
+
+    private func start() {
+        if let cached = loader.cached(), cached.address == loader.address {
+            use(cached)
+            openEditor()
+            refreshInBackground()
+        } else {
+            cover.show(text: "Getting WME Studio…")
+            Task { await firstDownload() }
+        }
+    }
+
+    private func firstDownload() async {
+        do {
+            let fresh = try await loader.fetch()
+            use(fresh)
+            openEditor()
+        } catch {
+            cover.hide()
+            let alert = UIAlertController(title: "WME Studio couldn’t be downloaded", message: error.localizedDescription, preferredStyle: .alert)
+            alert.addAction(UIAlertAction(title: "Try again", style: .default) { [weak self] _ in
+                self?.cover.show(text: "Getting WME Studio…")
+                Task { await self?.firstDownload() }
+            })
+            alert.addAction(UIAlertAction(title: "Studio file address…", style: .default) { [weak self] _ in self?.askForAddress() })
+            alert.addAction(UIAlertAction(title: "Open the editor without Studio", style: .cancel) { [weak self] _ in
+                self?.studioOff = true
+                self?.openEditor()
+            })
+            present(alert, animated: true)
+        }
+    }
+
+    private func refreshInBackground() {
+        Task {
+            guard let fresh = try? await loader.fetch() else { return }
+            guard fresh.main != bundle?.main || fresh.requires != bundle?.requires else { return }
+            pendingBundle = fresh
+            showNotice("WME Studio \(fresh.version) is ready · Tap to reload")
+        }
+    }
+
+    private func use(_ newBundle: StudioBundle) {
+        bundle = newBundle
+        studioCode = StudioScript.code(for: newBundle)
+        studioOff = false
+        installScript()
+    }
+
+    /// Puts Studio on the next page that starts, with the values saved so far.
+    private func installScript() {
+        let controller = webView.configuration.userContentController
+        controller.removeAllUserScripts()
+        guard !studioOff, let bundle else { return }
+        let source = StudioScript.source(bundle: bundle, code: studioCode, values: store.values, appVersion: appVersion)
+        controller.addUserScript(WKUserScript(source: source, injectionTime: .atDocumentStart, forMainFrameOnly: true, in: .page))
+    }
+
+    private func openEditor() {
+        cover.show(text: "Opening the editor…")
+        webView.load(URLRequest(url: Self.editorAddress))
+    }
+
+    private func reloadEditor() {
+        if let pending = pendingBundle { use(pending); pendingBundle = nil }
+        notice?.removeFromSuperview(); notice = nil
+        installScript()
+        if webView.url == nil { openEditor() } else { webView.reload() }
+    }
+
+    @objc private func goingAway() { store.flush() }
+
+    // MARK: The app's menu (shake the phone, or press with three fingers)
+
+    @objc private func shaken() { showMenu() }
+
+    @objc private func threeFingerPress(_ gesture: UILongPressGestureRecognizer) {
+        if gesture.state == .began { showMenu() }
+    }
+
+    private func showMenu() {
+        guard presentedViewController == nil else { return }
+        let title = bundle.map { "\($0.name) \($0.version)" } ?? "WME Studio"
+        let sheet = UIAlertController(title: title, message: "App \(appVersion)", preferredStyle: .actionSheet)
+        sheet.addAction(UIAlertAction(title: "Reload the editor", style: .default) { [weak self] _ in self?.reloadEditor() })
+        sheet.addAction(UIAlertAction(title: "Check for a newer Studio", style: .default) { [weak self] _ in self?.updateNow() })
+        for item in menuItems {
+            sheet.addAction(UIAlertAction(title: item.name, style: .default) { [weak self] _ in
+                self?.webView.evaluateJavaScript("window.__wsAppMenuRun && window.__wsAppMenuRun(\(item.id))", in: nil, in: .page) { _ in }
+            })
+        }
+        sheet.addAction(UIAlertAction(title: "Studio file address…", style: .default) { [weak self] _ in self?.askForAddress() })
+        sheet.addAction(UIAlertAction(title: studioOff ? "Turn Studio back on" : "Open the editor without Studio", style: .default) { [weak self] _ in
+            guard let self else { return }
+            self.studioOff.toggle()
+            self.reloadEditor()
+        })
+        sheet.addAction(UIAlertAction(title: "Cancel", style: .cancel))
+        if let popover = sheet.popoverPresentationController {
+            popover.sourceView = view
+            popover.sourceRect = CGRect(x: view.bounds.midX, y: view.bounds.midY, width: 1, height: 1)
+            popover.permittedArrowDirections = []
+        }
+        present(sheet, animated: true)
+    }
+
+    private func updateNow() {
+        cover.show(text: "Getting WME Studio…")
+        Task {
+            do {
+                let fresh = try await loader.fetch()
+                pendingBundle = fresh
+                reloadEditor()
+            } catch {
+                cover.hide()
+                let alert = UIAlertController(title: "No newer Studio", message: error.localizedDescription, preferredStyle: .alert)
+                alert.addAction(UIAlertAction(title: "OK", style: .default))
+                present(alert, animated: true)
+            }
+        }
+    }
+
+    private func askForAddress() {
+        let alert = UIAlertController(
+            title: "Studio file address",
+            message: "Paste the install link of your WME Studio beta, from the Beta page. Leave it empty for the released Studio.",
+            preferredStyle: .alert
+        )
+        alert.addTextField { [weak self] field in
+            field.text = self?.loader.address
+            field.keyboardType = .URL
+            field.autocapitalizationType = .none
+            field.autocorrectionType = .no
+            field.clearButtonMode = .whileEditing
+        }
+        alert.addAction(UIAlertAction(title: "Cancel", style: .cancel))
+        alert.addAction(UIAlertAction(title: "Use it", style: .default) { [weak self, weak alert] _ in
+            guard let self else { return }
+            self.loader.address = alert?.textFields?.first?.text ?? ""
+            self.loader.forget()
+            self.cover.show(text: "Getting WME Studio…")
+            Task { await self.firstDownload() }
+        })
+        present(alert, animated: true)
+    }
+
+    private func showNotice(_ text: String) {
+        notice?.removeFromSuperview()
+        var configuration = UIButton.Configuration.filled()
+        configuration.title = text
+        configuration.baseBackgroundColor = UIColor(red: 0.24, green: 0.48, blue: 1, alpha: 1)
+        configuration.baseForegroundColor = .white
+        configuration.cornerStyle = .capsule
+        configuration.contentInsets = NSDirectionalEdgeInsets(top: 10, leading: 16, bottom: 10, trailing: 16)
+        let button = UIButton(configuration: configuration, primaryAction: UIAction { [weak self] _ in self?.reloadEditor() })
+        button.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(button)
+        NSLayoutConstraint.activate([
+            button.centerXAnchor.constraint(equalTo: view.centerXAnchor),
+            button.bottomAnchor.constraint(equalTo: view.safeAreaLayoutGuide.bottomAnchor, constant: -24),
+            button.leadingAnchor.constraint(greaterThanOrEqualTo: view.leadingAnchor, constant: 16)
+        ])
+        notice = button
+    }
+
+    // MARK: Messages from the page
+
+    fileprivate func received(_ message: WKScriptMessage) {
+        let body = message.body as? [String: Any] ?? [:]
+        switch message.name {
+        case "wsstore":
+            guard let key = body["key"] as? String else { return }
+            if body["op"] as? String == "delete" { store.delete(key) }
+            else if let value = body["value"] as? String { store.set(key, value) }
+        case "wsclip":
+            UIPasteboard.general.string = body["text"] as? String ?? ""
+        case "wsopen":
+            if let address = body["url"] as? String, let url = URL(string: address) { openOutside(url) }
+        case "wsmenu":
+            let items = body["items"] as? [[String: Any]] ?? []
+            menuItems = items.compactMap { item in
+                guard let id = (item["id"] as? NSNumber)?.intValue, let name = item["name"] as? String else { return nil }
+                return (id, name)
+            }
+        case "wsapp":
+            if body["op"] as? String == "menu" { showMenu() }
+        case "wsxhrAbort":
+            if let id = (body["id"] as? NSNumber)?.intValue { requests.abort(id) }
+        default:
+            break
+        }
+    }
+
+    fileprivate func received(_ message: WKScriptMessage, reply: @escaping (Any?, String?) -> Void) {
+        guard message.name == "wsxhr", let body = message.body as? [String: Any] else { reply(nil, "Unknown request"); return }
+        requests.send(body) { answer in reply(answer, nil) }
+    }
+
+    // MARK: Leaving the editor
+
+    private func isEditorSite(_ url: URL) -> Bool {
+        guard let host = url.host?.lowercased() else { return false }
+        return host == "waze.com" || host.hasSuffix(".waze.com")
+    }
+
+    private func openOutside(_ url: URL) {
+        if url.scheme == "http" || url.scheme == "https" {
+            let safari = SFSafariViewController(url: url)
+            safari.preferredControlTintColor = UIColor(named: "AccentColor")
+            present(safari, animated: true)
+        } else {
+            UIApplication.shared.open(url)
+        }
+    }
+}
+
+// MARK: - Navigation and the page's own dialogs
+
+extension EditorViewController: WKNavigationDelegate, WKUIDelegate {
+    func webView(_ webView: WKWebView, decidePolicyFor navigationAction: WKNavigationAction, decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
+        guard let url = navigationAction.request.url else { decisionHandler(.allow); return }
+        let mainFrame = navigationAction.targetFrame?.isMainFrame ?? false
+        if !mainFrame { decisionHandler(.allow); return }
+
+        let host = url.host?.lowercased() ?? ""
+        if host == "accounts.google.com" || host == "appleid.apple.com" {
+            decisionHandler(.cancel)
+            let alert = UIAlertController(
+                title: "Sign in with your Waze account",
+                message: "Google and Apple don’t allow signing in inside apps. Use your Waze username and password on the editor’s sign-in page.",
+                preferredStyle: .alert
+            )
+            alert.addAction(UIAlertAction(title: "OK", style: .default))
+            present(alert, animated: true)
+            return
+        }
+        if url.scheme != "http" && url.scheme != "https" && url.scheme != "about" && url.scheme != "blob" && url.scheme != "data" {
+            decisionHandler(.cancel)
+            UIApplication.shared.open(url)
+            return
+        }
+        if (url.scheme == "http" || url.scheme == "https") && !isEditorSite(url) {
+            decisionHandler(.cancel)
+            openOutside(url)
+            return
+        }
+        // A new page in the editor: Studio goes on it with the latest saved values.
+        installScript()
+        decisionHandler(.allow)
+    }
+
+    func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        cover.hide()
+    }
+
+    func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
+        cover.hide()
+    }
+
+    func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
+        cover.hide()
+        let code = (error as NSError).code
+        guard code != NSURLErrorCancelled, code != 102 else { return }
+        let alert = UIAlertController(title: "The editor didn’t open", message: error.localizedDescription, preferredStyle: .alert)
+        alert.addAction(UIAlertAction(title: "Try again", style: .default) { [weak self] _ in self?.openEditor() })
+        present(alert, animated: true)
+    }
+
+    func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+        installScript()
+        webView.reload()
+    }
+
+    func webView(_ webView: WKWebView, createWebViewWith configuration: WKWebViewConfiguration, for navigationAction: WKNavigationAction, windowFeatures: WKWindowFeatures) -> WKWebView? {
+        if let url = navigationAction.request.url {
+            if isEditorSite(url) && url.path.contains("editor") { webView.load(URLRequest(url: url)) }
+            else { openOutside(url) }
+        }
+        return nil
+    }
+
+    func webView(_ webView: WKWebView, runJavaScriptAlertPanelWithMessage message: String, initiatedByFrame frame: WKFrameInfo, completionHandler: @escaping () -> Void) {
+        let alert = UIAlertController(title: nil, message: message, preferredStyle: .alert)
+        alert.addAction(UIAlertAction(title: "OK", style: .default) { _ in completionHandler() })
+        presentOrSkip(alert) { completionHandler() }
+    }
+
+    func webView(_ webView: WKWebView, runJavaScriptConfirmPanelWithMessage message: String, initiatedByFrame frame: WKFrameInfo, completionHandler: @escaping (Bool) -> Void) {
+        let alert = UIAlertController(title: nil, message: message, preferredStyle: .alert)
+        alert.addAction(UIAlertAction(title: "Cancel", style: .cancel) { _ in completionHandler(false) })
+        alert.addAction(UIAlertAction(title: "OK", style: .default) { _ in completionHandler(true) })
+        presentOrSkip(alert) { completionHandler(false) }
+    }
+
+    func webView(_ webView: WKWebView, runJavaScriptTextInputPanelWithPrompt prompt: String, defaultText: String?, initiatedByFrame frame: WKFrameInfo, completionHandler: @escaping (String?) -> Void) {
+        let alert = UIAlertController(title: nil, message: prompt, preferredStyle: .alert)
+        alert.addTextField { $0.text = defaultText }
+        alert.addAction(UIAlertAction(title: "Cancel", style: .cancel) { _ in completionHandler(nil) })
+        alert.addAction(UIAlertAction(title: "OK", style: .default) { [weak alert] _ in completionHandler(alert?.textFields?.first?.text) })
+        presentOrSkip(alert) { completionHandler(nil) }
+    }
+
+    /// The page's dialog, unless another one is already showing (the page then gets the "no" answer).
+    private func presentOrSkip(_ alert: UIAlertController, otherwise: () -> Void) {
+        guard presentedViewController == nil, view.window != nil else { otherwise(); return }
+        present(alert, animated: true)
+    }
+}
+
+/// Passes the page's messages on without the web view keeping the editor alive forever.
+private final class ScriptHandler: NSObject, WKScriptMessageHandler, WKScriptMessageHandlerWithReply {
+    weak var owner: EditorViewController?
+    init(_ owner: EditorViewController) { self.owner = owner }
+
+    func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
+        owner?.received(message)
+    }
+
+    func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage, replyHandler: @escaping (Any?, String?) -> Void) {
+        guard let owner else { replyHandler(nil, "The editor has closed"); return }
+        owner.received(message, reply: replyHandler)
+    }
+}
+
+/// What shows while Studio downloads or the editor first opens.
+final class LoadingCover: UIView {
+    private let label = UILabel()
+    private let spinner = UIActivityIndicatorView(style: .large)
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        backgroundColor = UIColor(named: "LaunchBackground")
+        isHidden = true
+        spinner.color = .white
+        label.textColor = UIColor(white: 1, alpha: 0.85)
+        label.font = .preferredFont(forTextStyle: .subheadline)
+        label.textAlignment = .center
+        label.numberOfLines = 0
+        let stack = UIStackView(arrangedSubviews: [spinner, label])
+        stack.axis = .vertical
+        stack.spacing = 14
+        stack.alignment = .center
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(stack)
+        NSLayoutConstraint.activate([
+            stack.centerXAnchor.constraint(equalTo: centerXAnchor),
+            stack.centerYAnchor.constraint(equalTo: centerYAnchor),
+            stack.leadingAnchor.constraint(greaterThanOrEqualTo: leadingAnchor, constant: 24)
+        ])
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) is not used") }
+
+    func show(text: String) {
+        label.text = text
+        isHidden = false
+        alpha = 1
+        spinner.startAnimating()
+        superview?.bringSubviewToFront(self)
+    }
+
+    func hide() {
+        guard !isHidden else { return }
+        UIView.animate(withDuration: 0.25, animations: { self.alpha = 0 }) { _ in
+            self.isHidden = true
+            self.spinner.stopAnimating()
+        }
+    }
+}

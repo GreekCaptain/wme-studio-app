@@ -1,0 +1,6 @@
+*.xcodeproj/
+build/
+DerivedData/
+*.log
+.DS_Store
+*.p8
