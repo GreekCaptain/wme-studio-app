@@ -58,6 +58,9 @@ final class EditorViewController: UIViewController {
         webView.backgroundColor = view.backgroundColor
         webView.scrollView.backgroundColor = view.backgroundColor
         webView.scrollView.bounces = false
+        // The web view sits inside the safe area itself; letting it add the notch's inset too pushed the editor
+        // sideways in landscape, so its right and bottom ran off the screen.
+        webView.scrollView.contentInsetAdjustmentBehavior = .never
         webView.allowsBackForwardNavigationGestures = false
         if #available(iOS 16.4, *) { webView.isInspectable = true }
         webView.translatesAutoresizingMaskIntoConstraints = false
@@ -65,8 +68,9 @@ final class EditorViewController: UIViewController {
         NSLayoutConstraint.activate([
             webView.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor),
             webView.bottomAnchor.constraint(equalTo: view.bottomAnchor),
-            webView.leadingAnchor.constraint(equalTo: view.leadingAnchor),
-            webView.trailingAnchor.constraint(equalTo: view.trailingAnchor)
+            // Clear of the notch and the rounded corners when the phone is turned sideways.
+            webView.leadingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.leadingAnchor),
+            webView.trailingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.trailingAnchor)
         ])
         requests = RequestBridge(cookieStore: configuration.websiteDataStore.httpCookieStore)
 
