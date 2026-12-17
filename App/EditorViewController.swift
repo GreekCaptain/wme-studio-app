@@ -17,6 +17,10 @@ final class EditorViewController: UIViewController {
     private let cover = LoadingCover()
     private var notice: UIButton?
     private var pendingBundle: StudioBundle?
+    private var signInView: SignInView?
+    /// The tester chose Waze's own sign-in page: the app's stays away until the editor has opened.
+    private var preferWebSignIn = false
+    private var signInTimer: Timer?
 
     private var appVersion: String {
         let info = Bundle.main.infoDictionary
@@ -32,6 +36,8 @@ final class EditorViewController: UIViewController {
         let configuration = WKWebViewConfiguration()
         configuration.websiteDataStore = .default()
         configuration.allowsInlineMediaPlayback = true
+        // "Continue with Google" presses the page's Google button for you, which opens Google's window.
+        configuration.preferences.javaScriptCanOpenWindowsAutomatically = true
         // Look like Safari on this iPhone: the editor turns some browsers away.
         let major = UIDevice.current.systemVersion.split(separator: ".").first.map(String.init) ?? "18"
         configuration.applicationNameForUserAgent = "Version/\(major).0 Mobile/15E148 Safari/604.1"
@@ -83,6 +89,12 @@ final class EditorViewController: UIViewController {
     // MARK: Starting
 
     private func start() {
+        // The Studio that came with the app, unless a Studio file address was given.
+        if loader.customAddress == nil, let builtIn = StudioLoader.builtIn() {
+            use(builtIn)
+            openEditor()
+            return
+        }
         if let cached = loader.cached(), cached.address == loader.address {
             use(cached)
             openEditor()
@@ -166,7 +178,9 @@ final class EditorViewController: UIViewController {
         let title = bundle.map { "\($0.name) \($0.version)" } ?? "WME Studio"
         let sheet = UIAlertController(title: title, message: "App \(appVersion)", preferredStyle: .actionSheet)
         sheet.addAction(UIAlertAction(title: "Reload the editor", style: .default) { [weak self] _ in self?.reloadEditor() })
-        sheet.addAction(UIAlertAction(title: "Check for a newer Studio", style: .default) { [weak self] _ in self?.updateNow() })
+        if loader.customAddress != nil || StudioLoader.builtIn() == nil {
+            sheet.addAction(UIAlertAction(title: "Check for a newer Studio", style: .default) { [weak self] _ in self?.updateNow() })
+        }
         for item in menuItems {
             sheet.addAction(UIAlertAction(title: item.name, style: .default) { [weak self] _ in
                 self?.webView.evaluateJavaScript("window.__wsAppMenuRun && window.__wsAppMenuRun(\(item.id))", in: nil, in: .page) { _ in }
@@ -206,11 +220,11 @@ final class EditorViewController: UIViewController {
     private func askForAddress() {
         let alert = UIAlertController(
             title: "Studio file address",
-            message: "Paste the install link of your WME Studio beta, from the Beta page. Leave it empty for the released Studio.",
+            message: "Paste the install link of a WME Studio beta, from the Beta page. Leave it empty to use the Studio that came with the app.",
             preferredStyle: .alert
         )
         alert.addTextField { [weak self] field in
-            field.text = self?.loader.address
+            field.text = self?.loader.customAddress
             field.keyboardType = .URL
             field.autocapitalizationType = .none
             field.autocorrectionType = .no
@@ -219,8 +233,13 @@ final class EditorViewController: UIViewController {
         alert.addAction(UIAlertAction(title: "Cancel", style: .cancel))
         alert.addAction(UIAlertAction(title: "Use it", style: .default) { [weak self, weak alert] _ in
             guard let self else { return }
-            self.loader.address = alert?.textFields?.first?.text ?? ""
+            self.loader.customAddress = alert?.textFields?.first?.text
             self.loader.forget()
+            if self.loader.customAddress == nil, let builtIn = StudioLoader.builtIn() {
+                self.use(builtIn)
+                self.reloadEditor()
+                return
+            }
             self.cover.show(text: "Getting WME Studio…")
             Task { await self.firstDownload() }
         })
@@ -304,6 +323,134 @@ final class EditorViewController: UIViewController {
     }
 }
 
+// MARK: - The app's own sign-in page
+
+extension EditorViewController {
+    private func isSignInPage(_ url: URL?) -> Bool {
+        guard let url, let host = url.host?.lowercased(), host == "waze.com" || host.hasSuffix(".waze.com") else { return false }
+        let path = url.path.lowercased()
+        return path.contains("/signin") || path.contains("/login")
+    }
+
+    /// Shows the app's sign-in page while Waze's is open behind it.
+    func syncSignIn() {
+        let onSignIn = isSignInPage(webView.url)
+        if !onSignIn { preferWebSignIn = false }
+        if onSignIn && !preferWebSignIn {
+            if signInView == nil { buildSignIn() }
+        } else if let view = signInView {
+            signInTimer?.invalidate()
+            UIView.animate(withDuration: 0.25, animations: { view.alpha = 0 }) { _ in view.removeFromSuperview() }
+            signInView = nil
+        }
+    }
+
+    private func buildSignIn() {
+        let sign = SignInView()
+        sign.translatesAutoresizingMaskIntoConstraints = false
+        view.insertSubview(sign, belowSubview: cover)
+        NSLayoutConstraint.activate([
+            sign.topAnchor.constraint(equalTo: view.topAnchor),
+            sign.bottomAnchor.constraint(equalTo: view.bottomAnchor),
+            sign.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            sign.trailingAnchor.constraint(equalTo: view.trailingAnchor)
+        ])
+        sign.onSignIn = { [weak self] name, secret in self?.signIn(name: name, secret: secret) }
+        sign.onGoogle = { [weak self] in self?.signInWithGoogle() }
+        sign.onForgot = { [weak self] in self?.showWebSignIn(openForm: true) }
+        sign.onUseWeb = { [weak self] in self?.showWebSignIn(openForm: false) }
+        signInView = sign
+    }
+
+    private func showWebSignIn(openForm: Bool) {
+        preferWebSignIn = true
+        syncSignIn()
+        if openForm { webView.callAsyncJavaScript(Self.pageHelpers + "pressText(/username|user name/i); return true;", arguments: [:], in: nil, in: .page) { _ in } }
+    }
+
+    /// Fills Waze's own form and presses its button. Waze's page then opens the editor, or stays with a message.
+    private func signIn(name: String, secret: String) {
+        let body = Self.pageHelpers + """
+        if (!findDeep('input[type="password"]')) { pressText(/username|user name/i); }
+        for (let i = 0; i < 30 && !findDeep('input[type="password"]') && !userField(); i++) await wait(100);
+        let who = userField(), pass = findDeep('input[type="password"]');
+        if (!who && !pass) return 'no-form';
+        if (who) type(who, name);
+        if (who && !pass) {
+          pressSubmit(who);
+          for (let i = 0; i < 40 && !findDeep('input[type="password"]'); i++) await wait(100);
+          pass = findDeep('input[type="password"]');
+          if (!pass) return 'no-password';
+        }
+        type(pass, secret);
+        await wait(150);
+        return pressSubmit(pass) ? 'sent' : 'no-button';
+        """
+        webView.callAsyncJavaScript(body, arguments: ["name": name, "secret": secret], in: nil, in: .page) { [weak self] result in
+            guard let self, let sign = self.signInView else { return }
+            switch result {
+            case .success(let value) where (value as? String) == "sent":
+                sign.clearPassword()
+                // Still on the sign-in page after a while: Waze said no, or wants a check of its own.
+                self.signInTimer?.invalidate()
+                self.signInTimer = Timer.scheduledTimer(withTimeInterval: 9, repeats: false) { [weak self] _ in
+                    guard let self, let sign = self.signInView, self.isSignInPage(self.webView.url) else { return }
+                    self.webView.callAsyncJavaScript(Self.pageHelpers + "return problemText();", arguments: [:], in: nil, in: .page) { result in
+                        let said = (try? result.get()) as? String ?? ""
+                        sign.show(problem: said.isEmpty ? "Waze didn’t sign you in. Check your username and password, or finish on Waze’s page." : said, offeringWeb: true)
+                    }
+                }
+            default:
+                sign.show(problem: "This sign-in page changed and the app can’t fill it. Use Waze’s page for now.", offeringWeb: true)
+            }
+        }
+    }
+
+    private func signInWithGoogle() {
+        let body = Self.pageHelpers + "return pressText(/google/i) ? 'pressed' : 'none';"
+        webView.callAsyncJavaScript(body, arguments: [:], in: nil, in: .page) { [weak self] result in
+            guard let self else { return }
+            if ((try? result.get()) as? String) != "pressed" { self.showWebSignIn(openForm: false) }
+        }
+    }
+
+    /// Small helpers for Waze's sign-in page, whose fields may sit inside its components' shadow roots.
+    static let pageHelpers = """
+    const wait = ms => new Promise(done => setTimeout(done, ms));
+    const allDeep = (selector, root = document, found = []) => {
+      for (const node of root.querySelectorAll(selector)) found.push(node);
+      for (const host of root.querySelectorAll('*')) if (host.shadowRoot) allDeep(selector, host.shadowRoot, found);
+      return found;
+    };
+    const visible = node => { const box = node.getBoundingClientRect(); return box.width > 0 && box.height > 0; };
+    const findDeep = selector => allDeep(selector).find(visible) || null;
+    const userField = () => allDeep('input').filter(visible).find(input => /username|email|user/i.test((input.name || '') + ' ' + (input.autocomplete || '') + ' ' + (input.id || '') + ' ' + (input.placeholder || '')) || input.type === 'email') || allDeep('input[type="text"]').find(visible) || null;
+    const type = (input, value) => {
+      const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
+      input.focus();
+      setter.call(input, value);
+      input.dispatchEvent(new Event('input', { bubbles: true, composed: true }));
+      input.dispatchEvent(new Event('change', { bubbles: true, composed: true }));
+    };
+    const label = node => ((node.innerText || node.textContent || node.value || node.getAttribute('aria-label') || '') + '').trim();
+    const pressText = pattern => {
+      const target = allDeep('button, wz-button, [role="button"], a, input[type="submit"]').filter(visible).find(node => pattern.test(label(node)));
+      if (!target) return false;
+      (target.shadowRoot?.querySelector('button') || target).click();
+      return true;
+    };
+    const pressSubmit = field => {
+      const form = field.closest('form');
+      const buttons = allDeep('button, wz-button, [role="button"], input[type="submit"]').filter(visible).filter(node => !/google|apple|facebook|forgot|username/i.test(label(node)));
+      const target = buttons.find(node => node.type === 'submit') || buttons.find(node => /sign in|log in|login|continue|next|submit/i.test(label(node)));
+      if (target) { (target.shadowRoot?.querySelector('button') || target).click(); return true; }
+      if (form) { form.requestSubmit ? form.requestSubmit() : form.submit(); return true; }
+      return false;
+    };
+    const problemText = () => (allDeep('[role="alert"], [class*="error" i], [class*="Error"]').filter(visible).map(node => label(node)).find(text => text.length > 3 && text.length < 200) || '');
+    """
+}
+
 // MARK: - Navigation and the page's own dialogs
 
 extension EditorViewController: WKNavigationDelegate, WKUIDelegate {
@@ -328,7 +475,12 @@ extension EditorViewController: WKNavigationDelegate, WKUIDelegate {
     }
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        syncSignIn()
         cover.hide()
+    }
+
+    func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
+        syncSignIn()
     }
 
     func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {

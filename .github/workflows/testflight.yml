@@ -1,5 +1,6 @@
 # Builds, signs and uploads the app to TestFlight. Run it from the Actions tab (Send to TestFlight › Run workflow).
-# Needs four repository secrets: APPLE_TEAM_ID, ASC_KEY_ID, ASC_ISSUER_ID and ASC_KEY_P8 (see README).
+# Needs four repository secrets: APPLE_TEAM_ID, ASC_KEY_ID, ASC_ISSUER_ID and ASC_KEY_P8 (see README), and
+# STUDIO_FILE_URL for the WME Studio built into the app.
 name: Send to TestFlight
 
 on:
@@ -14,6 +15,7 @@ jobs:
       ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
       ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
       ASC_KEY_P8: ${{ secrets.ASC_KEY_P8 }}
+      STUDIO_FILE_URL: ${{ secrets.STUDIO_FILE_URL }}
     steps:
       - uses: actions/checkout@v4
       - uses: maxim-lobanov/setup-xcode@v1
@@ -24,6 +26,8 @@ jobs:
           for name in APPLE_TEAM_ID ASC_KEY_ID ASC_ISSUER_ID ASC_KEY_P8; do
             if [ -z "${!name}" ]; then echo "::error::The secret $name is missing (Settings › Secrets and variables › Actions)."; exit 1; fi
           done
+      - name: Put WME Studio into the app
+        run: python3 ci/fetch-studio.py
       - name: Make the Xcode project
         run: |
           brew install xcodegen

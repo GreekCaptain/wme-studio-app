@@ -29,18 +29,46 @@ enum StudioLoaderError: LocalizedError {
 }
 
 final class StudioLoader {
-    /// Where WME Studio comes from once 5.0.0 is out. A tester puts their own beta link in its place (app menu ›
-    /// Studio file address).
+    /// Where WME Studio comes from when the app has none of its own and no address was given.
     static let releaseAddress = "https://wme-studio.com/studio/WME-Studio.user.js"
     private static let addressKey = "studioFileAddress"
 
-    var address: String {
-        get { UserDefaults.standard.string(forKey: Self.addressKey) ?? Self.releaseAddress }
+    /// A Studio file address the tester gave (app menu › Studio file address), used in place of the Studio built
+    /// into the app; nil for the built-in one.
+    var customAddress: String? {
+        get { UserDefaults.standard.string(forKey: Self.addressKey) }
         set {
-            let trimmed = newValue.trimmingCharacters(in: .whitespacesAndNewlines)
-            if trimmed.isEmpty || trimmed == Self.releaseAddress { UserDefaults.standard.removeObject(forKey: Self.addressKey) }
+            let trimmed = newValue?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            if trimmed.isEmpty { UserDefaults.standard.removeObject(forKey: Self.addressKey) }
             else { UserDefaults.standard.set(trimmed, forKey: Self.addressKey) }
         }
+    }
+
+    /// The address Studio is downloaded from.
+    var address: String { customAddress ?? Self.releaseAddress }
+
+    /// The Studio that came with the app (put in while it was built, see ci/fetch-studio.py), if it has one.
+    static func builtIn() -> StudioBundle? {
+        guard let folder = Bundle.main.url(forResource: "Studio", withExtension: nil, subdirectory: "Web"),
+              let data = try? Data(contentsOf: folder.appendingPathComponent("studio.json")),
+              let manifest = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let mainName = manifest["main"] as? String,
+              let main = try? String(contentsOf: folder.appendingPathComponent(mainName), encoding: .utf8) else { return nil }
+        let read = { (name: String) in (try? String(contentsOf: folder.appendingPathComponent(name), encoding: .utf8)) ?? "" }
+        let requires = (manifest["requires"] as? [String] ?? []).map(read)
+        var resources: [String: String] = [:]
+        for (label, name) in manifest["resources"] as? [String: String] ?? [:] { resources[label] = read(name) }
+        let matches = manifest["matches"] as? [String] ?? []
+        return StudioBundle(
+            address: "built-in",
+            main: main,
+            requires: requires,
+            resources: resources,
+            version: manifest["version"] as? String ?? "",
+            name: manifest["name"] as? String ?? "WME Studio",
+            matches: matches.isEmpty ? ["https://www.waze.com/*editor*", "https://beta.waze.com/*editor*"] : matches,
+            fetchedAt: Date()
+        )
     }
 
     private let folder: URL = {

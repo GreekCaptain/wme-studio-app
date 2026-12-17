@@ -4,3 +4,4 @@ DerivedData/
 *.log
 .DS_Store
 *.p8
+App/Web/Studio/

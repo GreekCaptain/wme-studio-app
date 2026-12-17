@@ -8,10 +8,11 @@ editor full screen.
 
 - **Shake the phone** (or press and hold with **three fingers**) for the app's menu: reload the editor, check for a
   newer Studio, Studio's own menu items, the Studio file address, or open the editor without Studio.
-- **Studio file address**: by default the app takes the released Studio from `wme-studio.com/studio/`. A tester pastes
-  their own **beta install link** from the Beta page here.
+- **WME Studio comes with the app** (put in while it is built). **Studio file address** in the menu swaps it for
+  another one, such as a tester's own **beta install link**; leave it empty to go back to the one in the app.
 - A newer Studio is downloaded in the background; a blue button at the bottom says when it's ready.
-- **Sign in with Google** opens Google in a sheet inside the app; it closes by itself once you are signed in.
+- **Signing in** uses the app's own page: your username and password go into Waze's sign-in page behind it.
+  **Continue with Google** opens Google in a sheet inside the app; it closes by itself once you are signed in.
 
 ## Building (no Mac needed)
 
@@ -36,6 +37,8 @@ GitHub builds the app on its Mac machines.
    - `ASC_KEY_ID`: the Key ID
    - `ASC_ISSUER_ID`: the Issuer ID
    - `ASC_KEY_P8`: everything in the `.p8` file (open it in Notepad, copy all of it)
+   - `STUDIO_FILE_URL`: the install link of the WME Studio to build into the app (your beta link from the Beta page).
+     Studio's files are downloaded while the app is built and never stored in this repository.
 6. **Actions** › **Send to TestFlight** › **Run workflow**. After 10–20 minutes the build shows in App Store Connect ›
    TestFlight. Add yourself under **Internal Testing** and install it with the **TestFlight** app.
 

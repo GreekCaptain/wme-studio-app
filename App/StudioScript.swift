@@ -42,7 +42,7 @@ final class ValueStore {
 /// its main file, all in one function, as a userscript manager runs them.
 enum StudioScript {
     private static let shim: String = {
-        guard let url = Bundle.main.url(forResource: "gm-shim", withExtension: "js"), let text = try? String(contentsOf: url, encoding: .utf8) else { return "" }
+        guard let url = Bundle.main.url(forResource: "gm-shim", withExtension: "js", subdirectory: "Web"), let text = try? String(contentsOf: url, encoding: .utf8) else { return "" }
         return text
     }()
 
