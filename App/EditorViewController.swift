@@ -183,6 +183,37 @@ final class EditorViewController: UIViewController {
         if gesture.state == .began { showMenu() }
     }
 
+    /// What the page and Studio see on this phone, copied for a bug report: the screen, touch, Studio's own marks on
+    /// the page and its saved phone settings. No account details.
+    private func copyDetails() {
+        let script = """
+        (() => {
+          const html = document.documentElement, marks = {};
+          for (const attribute of html.attributes) if (/^data-(wme-studio|ws)/.test(attribute.name)) marks[attribute.name] = attribute.value.slice(0, 60);
+          const media = query => { try { return matchMedia(query).matches; } catch (_) { return null; } };
+          return JSON.stringify({
+            page: location.pathname, app: window.WMEStudioApp ? { platform: window.WMEStudioApp.platform, version: window.WMEStudioApp.version } : null,
+            touchPoints: navigator.maxTouchPoints, coarse: media('(pointer: coarse)'), fine: media('(pointer: fine)'), hoverNone: media('(hover: none)'),
+            screen: [screen.width, screen.height], window: [innerWidth, innerHeight], dpr: devicePixelRatio, orientation: (screen.orientation && screen.orientation.type) || String(window.orientation),
+            topFrame: window.top === window.self, viewport: (document.querySelector('meta[name=viewport]') || {}).content || null,
+            studioOn: !!document.getElementById('wme-studio-userscript-ui'), marks
+          });
+        })()
+        """
+        webView.evaluateJavaScript(script, in: nil, in: .page) { [weak self] result in
+            guard let self else { return }
+            let page = (try? result.get()) as? String ?? "{\"error\": \"the page didn't answer\"}"
+            let saved = self.store.values.filter { $0.key.lowercased().contains("phone") || $0.key.hasSuffix(".enabled") || $0.key.hasSuffix("settings") }
+                .mapValues { $0.count > 300 ? String($0.prefix(300)) + "…" : $0 }
+            let savedText = (try? JSONSerialization.data(withJSONObject: saved, options: [.sortedKeys])).flatMap { String(data: $0, encoding: .utf8) } ?? "{}"
+            let text = "WME Studio app \(self.appVersion), \(self.bundle.map { "\($0.name) \($0.version)" } ?? "no Studio")\(self.studioOff ? " (off)" : "")\niOS \(UIDevice.current.systemVersion), \(UIDevice.current.model)\npage: \(page)\nsaved: \(savedText)"
+            UIPasteboard.general.string = text
+            let alert = UIAlertController(title: "Copied", message: "Paste it into the chat.", preferredStyle: .alert)
+            alert.addAction(UIAlertAction(title: "OK", style: .default))
+            self.present(alert, animated: true)
+        }
+    }
+
     private func showMenu() {
         guard presentedViewController == nil else { return }
         let title = bundle.map { "\($0.name) \($0.version)" } ?? "WME Studio"
@@ -196,6 +227,7 @@ final class EditorViewController: UIViewController {
                 self?.webView.evaluateJavaScript("window.__wsAppMenuRun && window.__wsAppMenuRun(\(item.id))", in: nil, in: .page) { _ in }
             })
         }
+        sheet.addAction(UIAlertAction(title: "Copy details for a bug report", style: .default) { [weak self] _ in self?.copyDetails() })
         sheet.addAction(UIAlertAction(title: "Studio file address…", style: .default) { [weak self] _ in self?.askForAddress() })
         sheet.addAction(UIAlertAction(title: studioOff ? "Turn Studio back on" : "Open the editor without Studio", style: .default) { [weak self] _ in
             guard let self else { return }
