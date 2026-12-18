@@ -25,15 +25,11 @@
 	<key>ITSAppUsesNonExemptEncryption</key>
 	<false/>
 	<key>NSLocationWhenInUseUsageDescription</key>
-	<string>The editor's “Where I am” button moves the map to where you are, and the camera uses it to find the road or place you’re looking at.</string>
+	<string>The editor's “Where I am” button moves the map to where you are.</string>
 	<key>NSCameraUsageDescription</key>
-	<string>To read speed limit signs, shop fronts and house numbers for the editor. The picture is read on this iPhone and isn’t uploaded.</string>
+	<string>To add a photo to a place in the editor.</string>
 	<key>NSPhotoLibraryUsageDescription</key>
 	<string>To add a photo to a place in the editor.</string>
-	<key>UIBackgroundModes</key>
-	<array>
-		<string>remote-notification</string>
-	</array>
 	<key>UILaunchScreen</key>
 	<dict>
 		<key>UIColorName</key>

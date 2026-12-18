@@ -53,8 +53,6 @@ final class EditorViewController: UIViewController {
             controller.add(ScriptHandler(self), contentWorld: .page, name: name)
         }
         controller.addScriptMessageHandler(ScriptHandler(self), contentWorld: .page, name: "wsxhr")
-        // What Studio asks the phone itself: notifications and the camera (5.1.0).
-        controller.addScriptMessageHandler(ScriptHandler(self), contentWorld: .page, name: "wsnative")
 
         webView = WKWebView(frame: .zero, configuration: configuration)
         webView.navigationDelegate = self
@@ -94,7 +92,6 @@ final class EditorViewController: UIViewController {
         press.cancelsTouchesInView = false
         view.addGestureRecognizer(press)
         NotificationCenter.default.addObserver(self, selector: #selector(shaken), name: ShakeWindow.shaken, object: nil)
-        NotificationCenter.default.addObserver(self, selector: #selector(notificationOpened), name: PushManager.opened, object: nil)
         NotificationCenter.default.addObserver(self, selector: #selector(goingAway), name: UIApplication.willResignActiveNotification, object: nil)
 
         signInWatch = Timer.scheduledTimer(withTimeInterval: 1.5, repeats: true) { [weak self] _ in self?.syncSignIn() }
@@ -376,43 +373,8 @@ final class EditorViewController: UIViewController {
     }
 
     fileprivate func received(_ message: WKScriptMessage, reply: @escaping (Any?, String?) -> Void) {
-        guard let body = message.body as? [String: Any] else { reply(nil, "Unknown request"); return }
-        if message.name == "wsnative" { native(body, reply: reply); return }
-        guard message.name == "wsxhr" else { reply(nil, "Unknown request"); return }
+        guard message.name == "wsxhr", let body = message.body as? [String: Any] else { reply(nil, "Unknown request"); return }
         requests.send(body) { answer in reply(answer, nil) }
-    }
-
-    // MARK: Notifications and the camera, for Studio
-
-    private func native(_ body: [String: Any], reply: @escaping (Any?, String?) -> Void) {
-        switch body["op"] as? String {
-        case "push-status":
-            PushManager.shared.status { reply($0, nil) }
-        case "push-enable":
-            PushManager.shared.enable { reply($0, nil) }
-        case "push-settings":
-            PushManager.shared.openSettings(); reply(["ok": true], nil)
-        case "pending":
-            reply(PushManager.shared.takePending() ?? [:], nil)
-        case "camera":
-            guard presentedViewController == nil else { reply(nil, "The camera is already open"); return }
-            let camera = CameraViewController(mode: body["mode"] as? String ?? "sign")
-            camera.finished = { result in reply(result ?? ["cancelled": true], nil) }
-            present(camera, animated: true)
-        default:
-            reply(nil, "Unknown request")
-        }
-    }
-
-    /// A notification (or its Open / Reply button) was tapped: Studio opens the request. If the editor isn't up yet,
-    /// Studio takes it when it starts ("pending").
-    @objc private func notificationOpened(_ note: Notification) {
-        guard let data = note.userInfo as? [String: Any], !studioOff, let url = webView.url, isEditorSite(url),
-              let json = try? JSONSerialization.data(withJSONObject: data), let text = String(data: json, encoding: .utf8) else { return }
-        let script = "window.__wsAppOpen ? (window.__wsAppOpen(\(text)), true) : false"
-        webView.evaluateJavaScript(script) { result, _ in
-            if (result as? Bool) == true { _ = PushManager.shared.takePending() }
-        }
     }
 
     // MARK: Leaving the editor

@@ -104,17 +104,7 @@ Object.defineProperty(window, '__wsAppMenuRun', {
 // What Studio can ask the app for itself.
 Object.defineProperty(window, 'WMEStudioApp', {
   configurable: true,
-  value: Object.freeze({
-    platform: 'ios', version: String(__wsInfo.version || ''), openMenu: () => __wsPost('wsapp', { op: 'menu' }),
-    // Notifications and the camera (app 1.1): each answers with a promise.
-    features: Object.freeze(['push', 'camera']),
-    native: (op, extra) => { const h = __wsNative('wsnative'); return h ? h.postMessage({ ...(extra || {}), op: String(op) }) : Promise.reject(new Error('This app is too old for that')); },
-    pushStatus: () => window.WMEStudioApp.native('push-status'),
-    enablePush: () => window.WMEStudioApp.native('push-enable'),
-    openPushSettings: () => window.WMEStudioApp.native('push-settings'),
-    pending: () => window.WMEStudioApp.native('pending'),
-    camera: mode => window.WMEStudioApp.native('camera', { mode: String(mode || 'sign') })
-  })
+  value: Object.freeze({ platform: 'ios', version: String(__wsInfo.version || ''), openMenu: () => __wsPost('wsapp', { op: 'menu' }) })
 });
 
 // ---- Requests to other sites -------------------------------------------------------------------------------------
