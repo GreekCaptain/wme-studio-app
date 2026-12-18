@@ -36,15 +36,16 @@ jobs:
         run: |
           mkdir -p "$RUNNER_TEMP/keys"
           printf '%s\n' "$ASC_KEY_P8" > "$RUNNER_TEMP/keys/AuthKey_$ASC_KEY_ID.p8"
+      # Built without signing: each run is a fresh Mac, and signing here made a new Apple Development certificate
+      # every time until the account's limit was reached. The upload step signs it with Apple's cloud-managed
+      # distribution certificate instead.
       - name: Build and sign
         run: |
           set -o pipefail
           xcodebuild -project WMEStudio.xcodeproj -scheme WMEStudio -configuration Release \
             -destination 'generic/platform=iOS' -archivePath "$RUNNER_TEMP/WMEStudio.xcarchive" \
-            -allowProvisioningUpdates \
-            -authenticationKeyPath "$RUNNER_TEMP/keys/AuthKey_$ASC_KEY_ID.p8" \
-            -authenticationKeyID "$ASC_KEY_ID" -authenticationKeyIssuerID "$ASC_ISSUER_ID" \
             DEVELOPMENT_TEAM="$APPLE_TEAM_ID" CURRENT_PROJECT_VERSION="${{ github.run_number }}" \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
             archive 2>&1 | tee archive.log | grep -E "error:|ARCHIVE (SUCCEEDED|FAILED)" || true
           grep -q "ARCHIVE SUCCEEDED" archive.log
       - name: Upload to TestFlight
