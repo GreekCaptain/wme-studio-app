@@ -25,6 +25,9 @@ final class EditorViewController: UIViewController {
     private var signInWatch: Timer?
     /// Waze's sign-in is on screen, as its own page or as the box inside the editor.
     private var onSignIn = false
+    /// Looks, while the opening screen is up, whether the map and Studio are ready to be shown.
+    private var readyWatch: Timer?
+    private var readyDeadline = Date()
 
     private var appVersion: String {
         let info = Bundle.main.infoDictionary
@@ -110,7 +113,7 @@ final class EditorViewController: UIViewController {
             openEditor()
             refreshInBackground()
         } else {
-            cover.show(text: "Getting WME Studio…")
+            cover.show(text: "Getting WME Studio")
             Task { await firstDownload() }
         }
     }
@@ -124,7 +127,7 @@ final class EditorViewController: UIViewController {
             cover.hide()
             let alert = UIAlertController(title: "WME Studio couldn’t be downloaded", message: error.localizedDescription, preferredStyle: .alert)
             alert.addAction(UIAlertAction(title: "Try again", style: .default) { [weak self] _ in
-                self?.cover.show(text: "Getting WME Studio…")
+                self?.cover.show(text: "Getting WME Studio")
                 Task { await self?.firstDownload() }
             })
             alert.addAction(UIAlertAction(title: "Studio file address…", style: .default) { [weak self] _ in self?.askForAddress() })
@@ -149,6 +152,8 @@ final class EditorViewController: UIViewController {
         bundle = newBundle
         studioCode = StudioScript.code(for: newBundle)
         studioOff = false
+        // "5.0.0-beta.557" shows as "5.0" under the logo.
+        cover.versionText = newBundle.version.split(separator: ".").prefix(2).map(String.init).joined(separator: ".")
         installScript()
     }
 
@@ -162,7 +167,7 @@ final class EditorViewController: UIViewController {
     }
 
     private func openEditor() {
-        cover.show(text: "Opening the editor…")
+        cover.show(text: "Opening the editor")
         webView.load(URLRequest(url: Self.editorAddress))
     }
 
@@ -276,7 +281,7 @@ final class EditorViewController: UIViewController {
     }
 
     private func updateNow() {
-        cover.show(text: "Getting WME Studio…")
+        cover.show(text: "Getting WME Studio")
         Task {
             do {
                 let fresh = try await loader.fetch()
@@ -314,7 +319,7 @@ final class EditorViewController: UIViewController {
                 self.reloadEditor()
                 return
             }
-            self.cover.show(text: "Getting WME Studio…")
+            self.cover.show(text: "Getting WME Studio")
             Task { await self.firstDownload() }
         })
         present(alert, animated: true)
@@ -417,6 +422,50 @@ extension EditorViewController {
     """
 
     /// Shows the app's sign-in page while Waze's is open behind it.
+    // MARK: Opening screen
+
+    /// The editor is ready to show once WME has its map and data, and Studio has put its look on the page. The
+    /// opening screen stays up until then (at most 15 seconds after the page loaded), so the plain editor never shows.
+    private func readyCheck() -> String {
+        let studio = studioOff ? "true" : "document.documentElement.getAttribute('data-wme-studio') === 'on'"
+        return """
+        (() => { try {
+          const W = window.W;
+          if (!W || !W.map || !W.model || !W.model.segments) return false;
+          const state = W.userscripts && W.userscripts.state;
+          if (state && 'isReady' in state && !state.isReady) return false;
+          return \(studio);
+        } catch (_) { return false; } })()
+        """
+    }
+
+    private func watchForReady() {
+        guard cover.isShowing, readyWatch == nil else { return }
+        readyDeadline = Date().addingTimeInterval(15)
+        readyWatch = Timer.scheduledTimer(withTimeInterval: 0.35, repeats: true) { [weak self] _ in self?.checkReady() }
+        checkReady()
+    }
+
+    private func checkReady() {
+        guard cover.isShowing else { stopReadyWatch(); return }
+        if onSignIn || Date() > readyDeadline {
+            stopReadyWatch()
+            cover.finish()
+            return
+        }
+        guard let url = webView.url, isEditorSite(url) else { return }
+        webView.evaluateJavaScript(readyCheck()) { [weak self] result, _ in
+            guard let self, (result as? Bool) == true, self.cover.isShowing else { return }
+            self.stopReadyWatch()
+            self.cover.finish()
+        }
+    }
+
+    private func stopReadyWatch() {
+        readyWatch?.invalidate()
+        readyWatch = nil
+    }
+
     func syncSignIn() {
         if isSignInPage(webView.url) { applySignIn(true); return }
         guard let url = webView.url, isEditorSite(url) else { applySignIn(false); return }
@@ -427,6 +476,8 @@ extension EditorViewController {
 
     private func applySignIn(_ shown: Bool) {
         onSignIn = shown
+        // Waze's sign-in is ready to use: the opening screen opens onto it straight away.
+        if shown, cover.isShowing { stopReadyWatch(); cover.finish() }
         if !shown { preferWebSignIn = false }
         if shown && !preferWebSignIn {
             if signInView == nil { buildSignIn() }
@@ -574,18 +625,21 @@ extension EditorViewController: WKNavigationDelegate, WKUIDelegate {
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
         syncSignIn()
-        cover.hide()
+        watchForReady()
     }
 
     func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
         syncSignIn()
+        if cover.isShowing, let url = webView.url, isEditorSite(url), !isSignInPage(url) { cover.say("Loading the map") }
     }
 
     func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
+        stopReadyWatch()
         cover.hide()
     }
 
     func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
+        stopReadyWatch()
         cover.hide()
         let code = (error as NSError).code
         guard code != NSURLErrorCancelled, code != 102 else { return }
@@ -658,52 +712,6 @@ private final class ScriptHandler: NSObject, WKScriptMessageHandler, WKScriptMes
     func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage, replyHandler: @escaping (Any?, String?) -> Void) {
         guard let owner else { replyHandler(nil, "The editor has closed"); return }
         owner.received(message, reply: replyHandler)
-    }
-}
-
-/// What shows while Studio downloads or the editor first opens.
-final class LoadingCover: UIView {
-    private let label = UILabel()
-    private let spinner = UIActivityIndicatorView(style: .large)
-
-    override init(frame: CGRect) {
-        super.init(frame: frame)
-        backgroundColor = UIColor(named: "LaunchBackground")
-        isHidden = true
-        spinner.color = .white
-        label.textColor = UIColor(white: 1, alpha: 0.85)
-        label.font = .preferredFont(forTextStyle: .subheadline)
-        label.textAlignment = .center
-        label.numberOfLines = 0
-        let stack = UIStackView(arrangedSubviews: [spinner, label])
-        stack.axis = .vertical
-        stack.spacing = 14
-        stack.alignment = .center
-        stack.translatesAutoresizingMaskIntoConstraints = false
-        addSubview(stack)
-        NSLayoutConstraint.activate([
-            stack.centerXAnchor.constraint(equalTo: centerXAnchor),
-            stack.centerYAnchor.constraint(equalTo: centerYAnchor),
-            stack.leadingAnchor.constraint(greaterThanOrEqualTo: leadingAnchor, constant: 24)
-        ])
-    }
-
-    required init?(coder: NSCoder) { fatalError("init(coder:) is not used") }
-
-    func show(text: String) {
-        label.text = text
-        isHidden = false
-        alpha = 1
-        spinner.startAnimating()
-        superview?.bringSubviewToFront(self)
-    }
-
-    func hide() {
-        guard !isHidden else { return }
-        UIView.animate(withDuration: 0.25, animations: { self.alpha = 0 }) { _ in
-            self.isHidden = true
-            self.spinner.stopAnimating()
-        }
     }
 }
 
